@@ -1,5 +1,6 @@
 //! End-to-end checks: they run the built program on files under `target/tmp` and need that folder to be on a
-//! volume with block cloning (ReFS / Dev Drive). Elsewhere each test prints "skipped" and passes.
+//! volume with block cloning (ReFS / Dev Drive). Elsewhere each test prints "skipped" and passes, unless
+//! DEVDRIVEDEDUP_REQUIRE_REFS is set (CI sets it), in which case it fails.
 //!
 //! Test files are flushed to disk when written: a file still in the write cache has no place on disk yet,
 //! which would hide what the cluster map checks are meant to show.
@@ -44,6 +45,7 @@ fn test_dir(name: &str) -> Option<PathBuf> {
     fs::create_dir_all(&dir).unwrap();
     let probe = run(&dir, &["--dry-run"]);
     if probe.code == 1 && probe.err.contains("block cloning") {
+        assert!(std::env::var_os("DEVDRIVEDEDUP_REQUIRE_REFS").is_none(), "{} is not on a volume with block cloning", dir.display());
         eprintln!("skipped: {} is not on a volume with block cloning", dir.display());
         return None;
     }

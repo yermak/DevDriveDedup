@@ -175,11 +175,22 @@ const USAGE: &str = "usage: devdrivededup <path> [--dry-run] [--include-read-onl
   --buffer-mb N        read buffer per hashing thread, 1 to 1024 (default 1)
   --large              preset for big files: 16 MiB buffers, 4 threads
   --min-size B         ignore smaller files (default and minimum: one cluster)
+  --version            print the version and exit
 All buffers together, (threads + 2) x buffer, may not exceed 4 GiB.
 
 exit status: 0 done, 1 could not start, 2 bad arguments, 3 done but some files failed (see the summary)";
 
+/// The release version, set by the release build; a local build reports the version in Cargo.toml.
+const VERSION: &str = match option_env!("DEVDRIVEDEDUP_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("devdrivededup {VERSION}");
+        return ExitCode::SUCCESS;
+    }
     let (root, mut cfg) = match parse_args(std::env::args_os().skip(1)) {
         Ok(parsed) => parsed,
         Err(msg) => {
