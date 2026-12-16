@@ -33,7 +33,7 @@ impl Run {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_drivededup")).arg(dir).args(args).output().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_devdrivededup")).arg(dir).args(args).output().unwrap();
     Run { code: output.status.code().unwrap(), out: String::from_utf8_lossy(&output.stdout).into(), err: String::from_utf8_lossy(&output.stderr).into() }
 }
 
@@ -188,7 +188,7 @@ fn exit_status_reports_failures() {
     for bad in [&["--bogus"][..], &["--threads", "0"], &["--threads", "257"], &["--threads", "16", "--buffer-mb", "1024"], &["extra-path"]] {
         assert_eq!(run(&dir, bad).code, 2, "{bad:?}");
     }
-    assert_eq!(Command::new(env!("CARGO_BIN_EXE_drivededup")).output().unwrap().status.code(), Some(2));
+    assert_eq!(Command::new(env!("CARGO_BIN_EXE_devdrivededup")).output().unwrap().status.code(), Some(2));
     assert_eq!(run(&dir.join("missing"), &[]).code, 1);
 
     // A file another program holds open without sharing cannot be read: the run completes and says so.

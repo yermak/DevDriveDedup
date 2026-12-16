@@ -56,7 +56,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivededup"
+name = "devdrivededup"
 version = "0.1.0"
 dependencies = [
  "blake3",

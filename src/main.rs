@@ -1,4 +1,4 @@
-//! drivededup: finds identical files under a directory and makes them share disk clusters
+//! DevDriveDedup: finds identical files under a directory and makes them share disk clusters
 //! (ReFS block cloning, the copy-on-write feature of a Windows Dev Drive).
 //!
 //! Pipeline: one walker thread groups files by size -> N hash threads (BLAKE3) -> one cloner thread.
@@ -166,7 +166,7 @@ impl Stats {
     }
 }
 
-const USAGE: &str = "usage: drivededup <path> [--dry-run] [--include-read-only] [--threads N] [--buffer-mb N] [--large] [--min-size BYTES]
+const USAGE: &str = "usage: devdrivededup <path> [--dry-run] [--include-read-only] [--threads N] [--buffer-mb N] [--large] [--min-size BYTES]
   --dry-run            report what would be deduplicated and saved, change nothing
   --include-read-only  also share read-only files (git objects, Go module cache). Their read-only
                        attribute is lifted for a moment to open them; if the program is killed in
