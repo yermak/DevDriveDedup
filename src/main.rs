@@ -17,7 +17,7 @@ use std::ffi::{OsString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -73,7 +73,6 @@ const SETTABLE_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x2000;
 /// sparse | reparse point (junction, symlink, cloud file) | compressed | offline | encrypted
 const SKIP_ATTRIBUTES: u32 = 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000;
 const FILE_BASIC_INFO: u32 = 0;
-const FILE_STANDARD_INFO: u32 = 1;
 const FILE_ID_INFO: u32 = 18;
 const ERROR_MORE_DATA: i32 = 234;
 /// A cluster reached its limit of references (about 8175).
@@ -115,8 +114,6 @@ struct Job {
     /// Last write time (FILETIME).
     mtime: u64,
     id: FileId,
-    /// Has other names (hard links), or the link count could not be read.
-    hard_linked: bool,
 }
 
 struct Config {
@@ -132,17 +129,31 @@ struct Config {
 struct Stats {
     found: AtomicU64,
     found_bytes: AtomicU64,
+    /// Under the minimum size: never read.
+    small: AtomicU64,
+    small_bytes: AtomicU64,
+    /// Same size as another file: sent to be hashed.
     candidates: AtomicU64,
+    candidate_bytes: AtomicU64,
     hashed: AtomicU64,
     hashed_bytes: AtomicU64,
+    /// Files with the same content as an earlier file, and the number of different contents they have.
     duplicates: AtomicU64,
+    sets: AtomicU64,
+    /// Duplicates deduplicated by this run (or that would be), and the bytes that stopped being a private copy.
     cloned: AtomicU64,
-    newly_shared: AtomicU64,
+    saved: AtomicU64,
+    /// Duplicates that shared all their whole clusters before this run.
     shared: AtomicU64,
+    /// Bytes duplicates already shared before this run.
+    saved_before: AtomicU64,
     hard_links: AtomicU64,
     read_only: AtomicU64,
     over_limit: AtomicU64,
+    /// Everything that failed; decides the exit status.
     failed: AtomicU64,
+    /// The part of `failed` that are duplicates that could not be deduplicated.
+    duplicates_failed: AtomicU64,
     /// "what failed: why" -> (count, one example path)
     errors: Mutex<HashMap<String, (u64, PathBuf)>>,
 }
@@ -156,7 +167,7 @@ impl Stats {
 }
 
 const USAGE: &str = "usage: drivededup <path> [--dry-run] [--include-read-only] [--threads N] [--buffer-mb N] [--large] [--min-size BYTES]
-  --dry-run            report what would be shared, change nothing
+  --dry-run            report what would be deduplicated and saved, change nothing
   --include-read-only  also share read-only files (git objects, Go module cache). Their read-only
                        attribute is lifted for a moment to open them; if the program is killed in
                        that moment the file stays writable. Without this option they are skipped.
@@ -231,30 +242,57 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    summary(&stats, &cfg, started.elapsed());
+    if stats.failed.load(Relaxed) > 0 { ExitCode::from(3) } else { ExitCode::SUCCESS }
+}
+
+/// The report at the end. The two breakdowns add up: scanned files into what happened to them when listed,
+/// duplicates into what happened to each.
+fn summary(stats: &Stats, cfg: &Config, elapsed: Duration) {
     let n = |v: &AtomicU64| v.load(Relaxed);
     let dry = cfg.dry_run;
-    println!("files found:        {} ({})", n(&stats.found), bytes(n(&stats.found_bytes)));
-    println!("hashed:             {} ({}), same size as another file and at least {}", n(&stats.hashed), bytes(n(&stats.hashed_bytes)), bytes(cfg.min_size));
-    println!("duplicate files:    {}", n(&stats.duplicates));
-    println!("{:<20}{}", if dry { "would share:" } else { "now sharing:" }, n(&stats.cloned));
-    println!(
-        "{:<20}{} (clusters that {} a private copy, from the cluster maps; not measured free space)",
-        if dry { "would newly share:" } else { "newly shared:" },
-        bytes(n(&stats.newly_shared)),
-        if dry { "have" } else { "had" }
-    );
-    println!("already shared:     {}", n(&stats.shared));
-    println!("hard links:         {} (other names of a file that was already counted)", n(&stats.hard_links));
-    println!("read-only skipped:  {}{}", n(&stats.read_only), if cfg.include_read_only { "" } else { " (--include-read-only shares them too)" });
-    println!("over the limit:     {} (a cluster takes about 8175 references; these files became new sources)", n(&stats.over_limit));
-    println!("failed:             {}", n(&stats.failed));
-    let mut errors: Vec<_> = stats.errors.into_inner().unwrap().into_iter().collect();
-    errors.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
-    for (what, (count, example)) in errors.iter().take(10) {
-        println!("  {count} x {what}\n      e.g. {}", example.display());
+    let row = |label: &str, files: u64, size: Option<u64>, note: &str| {
+        println!("  {label:<36}{:>11} {:<5} {:>11}  {note}", count(files), if files == 1 { "file" } else { "files" }, size.map(bytes).unwrap_or_default());
+    };
+    let unique = n(&stats.found) - n(&stats.small) - n(&stats.candidates);
+    let unique_bytes = n(&stats.found_bytes) - n(&stats.small_bytes) - n(&stats.candidate_bytes);
+    println!("Scanned {} files ({}) in {:.1} s", count(n(&stats.found)), bytes(n(&stats.found_bytes)), elapsed.as_secs_f64());
+    row(&format!("too small to share, under {}:", bytes(cfg.min_size)), n(&stats.small), Some(n(&stats.small_bytes)), "");
+    row("no other file of the same size:", unique, Some(unique_bytes), "not read");
+    row("read and compared:", n(&stats.hashed), Some(n(&stats.hashed_bytes)), "");
+    let unread = n(&stats.failed) - n(&stats.duplicates_failed);
+    row("could not be read:", unread, None, if unread > 0 { "files or folders, listed below" } else { "" });
+
+    println!("\nDuplicates: {} files in {} sets (copies of another file; each set also has one original)", count(n(&stats.duplicates)), count(n(&stats.sets)));
+    row(if dry { "would be deduplicated:" } else { "deduplicated by this run:" }, n(&stats.cloned), Some(n(&stats.saved)), if dry { "would be saved" } else { "saved" });
+    row("already deduplicated:", n(&stats.shared), Some(n(&stats.saved_before)), "saved by earlier runs");
+    row("skipped, read-only:", n(&stats.read_only), None, if cfg.include_read_only { "" } else { "--include-read-only shares them too" });
+    if n(&stats.over_limit) > 0 {
+        row("kept as an extra original:", n(&stats.over_limit), None, "a cluster can be shared about 8,175 times");
     }
-    println!("time:               {:.1} s", started.elapsed().as_secs_f64());
-    if n(&stats.failed) > 0 { ExitCode::from(3) } else { ExitCode::SUCCESS }
+    row("failed:", n(&stats.duplicates_failed), None, if n(&stats.duplicates_failed) > 0 { "left as they were, listed below" } else { "" });
+    if n(&stats.hard_links) > 0 {
+        println!("Hard links: {} more of the names found belong to files counted above; nothing to save there", count(n(&stats.hard_links)));
+    }
+
+    let mut errors: Vec<_> = stats.errors.lock().unwrap().iter().map(|(what, (times, example))| (*times, what.clone(), example.clone())).collect();
+    errors.sort_by_key(|(times, ..)| std::cmp::Reverse(*times));
+    if !errors.is_empty() {
+        println!("\nProblems:");
+    }
+    for (times, what, example) in errors.iter().take(10) {
+        println!("  {} x {what}\n      e.g. {}", count(*times), example.display());
+    }
+
+    println!();
+    if dry {
+        println!("A real run would save:  {} by deduplicating {} file(s)", bytes(n(&stats.saved)), count(n(&stats.cloned)));
+        println!("Saved here so far:      {}", bytes(n(&stats.saved_before)));
+    } else {
+        println!("Saved by this run:      {} by deduplicating {} file(s)", bytes(n(&stats.saved)), count(n(&stats.cloned)));
+        println!("Saved here in total:    {}, earlier runs included", bytes(n(&stats.saved) + n(&stats.saved_before)));
+    }
+    println!("Sizes come from the files' cluster maps (whole clusters of {}); the volume's free space was not measured.", bytes(cfg.cluster));
 }
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, Config), String> {
@@ -316,6 +354,7 @@ fn walk(root: PathBuf, jobs: mpsc::SyncSender<(PathBuf, u64)>, cfg: &Config, sta
     let mut by_size: HashMap<u64, Option<PathBuf>> = HashMap::new();
     let send = |path: PathBuf, size: u64| {
         stats.candidates.fetch_add(1, Relaxed);
+        stats.candidate_bytes.fetch_add(size, Relaxed);
         let _ = jobs.send((path, size));
     };
     let mut dirs = vec![root];
@@ -354,6 +393,8 @@ fn walk(root: PathBuf, jobs: mpsc::SyncSender<(PathBuf, u64)>, cfg: &Config, sta
             stats.found.fetch_add(1, Relaxed);
             stats.found_bytes.fetch_add(size, Relaxed);
             if size < cfg.min_size {
+                stats.small.fetch_add(1, Relaxed);
+                stats.small_bytes.fetch_add(size, Relaxed);
                 continue;
             }
             match by_size.get_mut(&size) {
@@ -406,9 +447,6 @@ fn hash_file(path: &Path, size: u64, buffer: &mut [u8], name: &mut [u16]) -> io:
         return Err(io::Error::other("the path now leads somewhere else (a link on the way)"));
     }
     let id = file_id(&file)?;
-    let mut standard = [0u64; 3]; // FILE_STANDARD_INFO: allocation size, end of file, number of links (u32), ...
-    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_STANDARD_INFO, standard.as_mut_ptr() as *mut c_void, 24) };
-    let hard_linked = ok == 0 || standard[2] as u32 != 1;
 
     let mut hasher = blake3::Hasher::new();
     let mut total = 0u64;
@@ -421,28 +459,29 @@ fn hash_file(path: &Path, size: u64, buffer: &mut [u8], name: &mut [u16]) -> io:
         total += n as u64;
     }
     let key = (size, *hasher.finalize().as_bytes(), attributes & FILE_ATTRIBUTE_INTEGRITY_STREAM != 0);
-    Ok((key, Job { path: path.to_path_buf(), size, mtime: meta.last_write_time(), id, hard_linked }))
+    Ok((key, Job { path: path.to_path_buf(), size, mtime: meta.last_write_time(), id }))
 }
 
 /// A file that later copies are cloned from: the first file seen with a given content.
 struct Keeper {
     job: Job,
     /// Its cluster map when last read. It can be out of date: used only to count, never to decide what is written.
-    map: Vec<Run>,
-    mapped: bool,
+    map: Option<Vec<Run>>,
 }
 
 /// Almost always one keeper. More only after a keeper's clusters reached their limit of references.
 struct Group {
     first: Keeper,
     more: Vec<Keeper>,
+    /// A duplicate has turned up, so this content counts as a set of duplicates.
+    counted: bool,
 }
 
 enum Outcome {
-    /// Every whole cluster already shared with a keeper, or the file is a hard link to one.
-    AlreadyShared,
-    /// Cloned, or would be in a dry run: the bytes that had a private copy before.
-    Shared(u64),
+    /// Every whole cluster already shared with a keeper (the bytes that share).
+    AlreadyShared(u64),
+    /// Cloned, or would be in a dry run: the bytes that had a private copy before, and those that shared already.
+    Shared { new: u64, already: u64 },
     /// Read-only and `--include-read-only` was not given.
     ReadOnly,
 }
@@ -469,40 +508,47 @@ impl Failure {
 /// The only thread that changes files.
 fn clone_worker(hashes: mpsc::Receiver<(Key, Job)>, cfg: &Config, stats: &Stats) {
     let mut groups: HashMap<Key, Group> = HashMap::new();
-    // Ids of the files with several names that were already handled, so each such file counts once.
-    let mut linked: HashSet<FileId> = HashSet::new();
+    // Files already handled, so one with several names (hard links) counts once.
+    let mut seen: HashSet<FileId> = HashSet::new();
     let mut cloner = Cloner { cfg, compare: [Vec::new(), Vec::new()], scratch: vec![0u64; 8192] };
     for (key, job) in hashes {
-        if job.hard_linked && !linked.insert(job.id) {
+        if !seen.insert(job.id) {
             stats.hard_links.fetch_add(1, Relaxed);
             continue;
         }
         let Some(group) = groups.get_mut(&key) else {
-            groups.insert(key, Group { first: Keeper { job, map: Vec::new(), mapped: false }, more: Vec::new() });
+            groups.insert(key, Group { first: Keeper { job, map: None }, more: Vec::new(), counted: false });
             continue;
         };
         stats.duplicates.fetch_add(1, Relaxed);
+        if !group.counted {
+            group.counted = true;
+            stats.sets.fetch_add(1, Relaxed);
+        }
         match cloner.share(group, &job) {
-            Ok(Outcome::Shared(bytes)) => {
+            Ok(Outcome::Shared { new, already }) => {
                 stats.cloned.fetch_add(1, Relaxed);
-                stats.newly_shared.fetch_add(bytes, Relaxed);
+                stats.saved.fetch_add(new, Relaxed);
+                stats.saved_before.fetch_add(already, Relaxed);
             }
-            Ok(Outcome::AlreadyShared) => {
+            Ok(Outcome::AlreadyShared(bytes)) => {
                 stats.shared.fetch_add(1, Relaxed);
+                stats.saved_before.fetch_add(bytes, Relaxed);
             }
             Ok(Outcome::ReadOnly) => {
                 stats.read_only.fetch_add(1, Relaxed);
             }
             Err(failure) => {
-                stats.newly_shared.fetch_add(failure.shared, Relaxed);
+                stats.saved.fetch_add(failure.shared, Relaxed);
                 // Expected with thousands of copies, so not a failure.
                 if failure.error.raw_os_error() == Some(ERROR_BLOCK_TOO_MANY_REFERENCES) {
                     stats.over_limit.fetch_add(1, Relaxed);
                 } else {
+                    stats.duplicates_failed.fetch_add(1, Relaxed);
                     stats.fail(failure.what, &failure.error, &job.path);
                 }
                 if failure.new_keeper {
-                    group.more.push(Keeper { job, map: Vec::new(), mapped: false });
+                    group.more.push(Keeper { job, map: None });
                 }
             }
         }
@@ -530,28 +576,24 @@ impl Cloner<'_> {
         let newest = group.more.len();
         let mut already = 0;
         for (i, keeper) in std::iter::once(&mut group.first).chain(&mut group.more).enumerate() {
-            if keeper.job.id == dup.id {
-                return Ok(Outcome::AlreadyShared);
-            }
-            if !keeper.mapped {
-                keeper.mapped = true;
+            if keeper.map.is_none() {
                 let source = open(&keeper.job.path, FILE_SHARE_ALL).and_then(|source| validate(&source, &keeper.job).map(|_| source));
-                match source {
-                    Ok(source) => keeper.map = extents(&source, clusters, &mut self.scratch),
-                    Err(e) if i == newest => return Err(Failure::keeper("keeper", e)),
-                    Err(_) => {}
+                // An unreadable keeper gets an empty map: it shares nothing and is not tried again.
+                keeper.map = Some(source.as_ref().map_or(Vec::new(), |source| extents(source, clusters, &mut self.scratch)));
+                if let (Err(e), true) = (source, i == newest) {
+                    return Err(Failure::keeper("keeper", e));
                 }
             }
-            already = shared_clusters(&keeper.map, &dup_map, 0, clusters);
+            already = shared_clusters(keeper.map.as_deref().unwrap_or_default(), &dup_map, 0, clusters);
             if already == clusters {
-                return Ok(Outcome::AlreadyShared);
+                return Ok(Outcome::AlreadyShared(clusters * self.cfg.cluster));
             }
         }
         if attributes & FILE_ATTRIBUTE_READONLY != 0 && !self.cfg.include_read_only {
             return Ok(Outcome::ReadOnly);
         }
         if self.cfg.dry_run {
-            return Ok(Outcome::Shared((clusters - already) * self.cfg.cluster));
+            return Ok(Outcome::Shared { new: (clusters - already) * self.cfg.cluster, already: already * self.cfg.cluster });
         }
         let keeper = group.more.last_mut().unwrap_or(&mut group.first);
         self.clone(keeper, dup, &probe, attributes)
@@ -564,7 +606,7 @@ impl Cloner<'_> {
         // From here until both handles close, no other program can open either file for writing.
         // A file that is open for writing elsewhere fails here and is skipped.
         let source = open(&keeper.job.path, FILE_SHARE_READ | FILE_SHARE_DELETE).map_err(|e| Failure::keeper("open keeper", e))?;
-        let source_attributes = validate(&source, &keeper.job).map_err(|e| Failure::keeper("keeper", e))?;
+        validate(&source, &keeper.job).map_err(|e| Failure::keeper("keeper", e))?;
         let target = writable(probe, attributes, &dup.path).map_err(|e| Failure::duplicate("open duplicate for writing", e))?;
         // Keep the timestamps: build tools (cargo, make) rebuild when the modification time moves.
         // 0xFFFFFFFF_FFFFFFFF tells Windows not to update these times for writes through this handle.
@@ -572,10 +614,7 @@ impl Cloner<'_> {
         if unsafe { SetFileTime(target.as_raw_handle(), null(), &keep, &keep) } == 0 {
             return Err(Failure::duplicate("keep timestamps", io::Error::last_os_error()));
         }
-        let attributes = validate(&target, dup).map_err(|e| Failure::duplicate("duplicate", e))?;
-        if (source_attributes ^ attributes) & FILE_ATTRIBUTE_INTEGRITY_STREAM != 0 {
-            return Err(Failure::duplicate("clone", io::Error::other("an integrity setting changed since the files were hashed")));
-        }
+        validate(&target, dup).map_err(|e| Failure::duplicate("duplicate", e))?;
         // The hashes are from earlier, and size + time do not prove the bytes are still the same (a write through
         // a memory map leaves the time alone). Both files are now closed to writers: compare them byte for byte.
         if self.compare[0].is_empty() {
@@ -583,7 +622,7 @@ impl Cloner<'_> {
         }
         same_content(&source, &target, dup.size, &mut self.compare).map_err(|e| Failure::duplicate("verify", e))?;
 
-        keeper.map = extents(&source, clusters, &mut self.scratch);
+        let map = keeper.map.insert(extents(&source, clusters, &mut self.scratch));
         let before = extents(&target, clusters, &mut self.scratch);
         // Only whole clusters can be shared; the partial last cluster is already identical, leave it alone.
         let (mut offset, mut shared) = (0, 0);
@@ -613,10 +652,10 @@ impl Cloner<'_> {
             }
             // A finished chunk shares all its clusters; those that already were do not count as new.
             let (from, to) = (offset / cluster, (offset + count) / cluster);
-            shared += (to - from - shared_clusters(&keeper.map, &before, from, to)) * cluster;
+            shared += (to - from - shared_clusters(map, &before, from, to)) * cluster;
             offset += count;
         }
-        Ok(Outcome::Shared(shared))
+        Ok(Outcome::Shared { new: shared, already: clusters * cluster - shared })
     }
 }
 
@@ -683,28 +722,17 @@ fn file_id(file: &File) -> io::Result<FileId> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(id) }
 }
 
-fn same_content(a: &File, b: &File, size: u64, buffers: &mut [Vec<u8>; 2]) -> io::Result<()> {
+/// Both handles must be at the start of their file.
+fn same_content(mut a: &File, mut b: &File, size: u64, buffers: &mut [Vec<u8>; 2]) -> io::Result<()> {
     let [x, y] = buffers;
     let mut offset = 0;
     while offset < size {
         let n = x.len().min((size - offset).try_into().unwrap_or(usize::MAX));
-        read_exact_at(a, &mut x[..n], offset)?;
-        read_exact_at(b, &mut y[..n], offset)?;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
         if x[..n] != y[..n] {
             return Err(io::Error::other("content differs from the keeper: a file changed after it was hashed"));
         }
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
-    while !buffer.is_empty() {
-        let n = file.seek_read(buffer, offset)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buffer = &mut buffer[n..];
         offset += n as u64;
     }
     Ok(())
@@ -780,18 +808,32 @@ fn shared_clusters(a: &[Run], b: &[Run], from: u64, to: u64) -> u64 {
 fn progress_line(stats: &Stats, cfg: &Config) -> String {
     let n = |v: &AtomicU64| v.load(Relaxed);
     let line = format!(
-        "found {} ({}) | hashed {}/{} ({}) | duplicates {} | {} {} | failed {}",
-        n(&stats.found),
+        "scanned {} ({}) | compared {}/{} | duplicates {} | {} {} | {} {} | failed {}",
+        count(n(&stats.found)),
         bytes(n(&stats.found_bytes)),
-        n(&stats.hashed),
-        n(&stats.candidates),
-        bytes(n(&stats.hashed_bytes)),
-        n(&stats.duplicates),
-        if cfg.dry_run { "would newly share" } else { "newly shared" },
-        bytes(n(&stats.newly_shared)),
-        n(&stats.failed)
+        count(n(&stats.hashed)),
+        count(n(&stats.candidates)),
+        count(n(&stats.duplicates)),
+        if cfg.dry_run { "to deduplicate" } else { "deduplicated" },
+        count(n(&stats.cloned)),
+        if cfg.dry_run { "would save" } else { "saved" },
+        bytes(n(&stats.saved)),
+        count(n(&stats.failed))
     );
     format!("{line:110}")
+}
+
+/// 1234567 -> "1,234,567"
+fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn bytes(n: u64) -> String {
@@ -826,6 +868,12 @@ mod tests {
         // A cluster with no known place (left out of the map) is never shared.
         assert_eq!(shared_clusters(&[(0, 100, 1), (2, 102, 1)], &whole, 0, 3), 2);
         assert_eq!(shared_clusters(&[], &whole, 0, 3), 0);
+    }
+
+    #[test]
+    fn counts_and_sizes_are_readable() {
+        assert_eq!([count(0), count(999), count(1000), count(1234567)], ["0", "999", "1,000", "1,234,567"]);
+        assert_eq!([bytes(0), bytes(1023), bytes(4096), bytes(5 << 30)], ["0 B", "1023 B", "4.0 KiB", "5.0 GiB"]);
     }
 
     fn config(args: &[&str]) -> Result<Config, String> {
