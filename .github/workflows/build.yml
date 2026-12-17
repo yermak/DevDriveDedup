@@ -1,0 +1,85 @@
+# Pull requests to main: lint, test and build.
+# Pushes to main (merged pull requests): the same, then a GitHub release tagged vX.Y.Z with the program attached.
+#
+# Versions: X.Y come from Cargo.toml, Z counts up. The first release of an X.Y is the full Cargo.toml version
+# (0.1.0); each later one is the newest vX.Y.* tag plus one. To start 0.2.0 or 1.0.0, change Cargo.toml.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Releases on main run one at a time, so two merges cannot claim the same version.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-2025
+    permissions:
+      contents: write # create the tag and the release
+    env:
+      DEVDRIVEDEDUP_REQUIRE_REFS: 1 # the end-to-end tests fail rather than skip when not on ReFS
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags, for the next version number
+
+      # The end-to-end tests need ReFS block cloning: copy the checkout onto a Dev Drive and work there.
+      - uses: samypr100/setup-dev-drive@v4
+        with:
+          drive-size: 8GB
+          workspace-copy: true
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+
+      - name: Version
+        id: version
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        run: |
+          $base = [version]((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version)
+          $latest = git tag --list "v$($base.Major).$($base.Minor).*" |
+            ForEach-Object { [version]$_.Substring(1) } | Sort-Object | Select-Object -Last 1
+          $next = if ($latest) { "$($latest.Major).$($latest.Minor).$($latest.Build + 1)" } else { "$base" }
+          "version=$next" >> $env:GITHUB_OUTPUT
+          "DEVDRIVEDEDUP_VERSION=$next" >> $env:GITHUB_ENV
+          "Version: $next"
+
+      - name: Lint, test, build
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        run: ./build.ps1 lint test build
+
+      - name: Package
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        run: |
+          $name = "devdrivededup-v${{ steps.version.outputs.version }}-windows-x64"
+          $version = & target/release/devdrivededup.exe --version
+          if ($version -ne "devdrivededup ${{ steps.version.outputs.version }}") { throw "built program reports '$version'" }
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive target/release/devdrivededup.exe, README.md, LICENSE "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "dist/$name.zip.sha256" -NoNewline
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: devdrivededup-${{ steps.version.outputs.version }}
+          path: ${{ env.DEV_DRIVE_WORKSPACE }}/dist/*
+
+      - name: Release
+        if: github.event_name == 'push'
+        working-directory: ${{ env.DEV_DRIVE_WORKSPACE }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v${{ steps.version.outputs.version }}"
+          gh release create $tag (Get-ChildItem dist).FullName --target $env:GITHUB_SHA --title $tag --generate-notes

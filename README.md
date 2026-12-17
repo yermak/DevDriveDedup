@@ -27,6 +27,12 @@ The program is `devdrivededup.exe`. Windows ignores case in command names, so `D
 | `uninstall` | Removes it from there. |
 | `clean` | Deletes `target`. |
 
+### Releases
+
+Every push to `main` (a merged pull request) is linted, tested on a Dev Drive and built by GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)). When that passes it is tagged and published as a release with generated notes and `devdrivededup-vX.Y.Z-windows-x64.zip` attached. Pull requests get the same checks without a release.
+
+Versions follow semver. `X.Y` comes from `Cargo.toml` and `Z` counts up by one per release: the first release is `0.1.0`, then `0.1.1`, `0.1.2` and so on. To move to `0.2.0` or `1.0.0`, change the version in `Cargo.toml`. `devdrivededup --version` prints the version a build was released as.
+
 ## Usage
 
 ```
